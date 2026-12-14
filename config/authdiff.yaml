@@ -1,0 +1,32 @@
+# AuthDiff config for the bundled VulnBank sandbox.
+target_url: http://localhost:8000
+
+# Test identities. `token: null` means "send no Authorization header".
+roles:
+  - name: admin
+    token: token-admin
+    user_id: 1
+  - name: user_a
+    token: token-user-a
+    user_id: 2
+  - name: user_b
+    token: token-user-b
+    user_id: 3
+  - name: guest
+    token: null
+    user_id: null
+
+# Who is SUPPOSED to be allowed in (drives BFLA detection).
+policy:
+  - method: GET
+    path_pattern: /admin/users
+    allowed_roles: [admin]
+
+# Real object IDs per path parameter, and which role owns each
+# (drives BOLA detection: a non-owner reaching it is the bug).
+seed_ids:
+  account_id:
+    - value: 1
+      owner: user_a
+    - value: 2
+      owner: user_b
