@@ -23,7 +23,7 @@ class Severity(str, Enum):
     @property
     def rank(self) -> int:
         # Enums have no natural order, so we define one explicitly.
-        # Needed in v1.0 for `--fail-on high`.
+        # Used by `--fail-on`.
         order = [Severity.LOW, Severity.MEDIUM, Severity.HIGH, Severity.CRITICAL]
         return order.index(self)
 
@@ -99,3 +99,5 @@ class Finding(BaseModel):
     victim_role: str | None = None  # BFLA has no victim object
     evidence: str  # human-readable explanation of why this is a finding
     repro_curl: str  # command that reproduces it
+    # Prerequisite requests (e.g. the victim's POST), run before repro_curl.
+    setup_curls: list[str] = Field(default_factory=list)

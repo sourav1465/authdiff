@@ -1,5 +1,7 @@
 """Command-line entrypoint: ties parser, config, replayer, classifier, report."""
 import asyncio
+from enum import Enum
+from pathlib import Path
 from typing import Annotated
 
 import httpx
@@ -10,9 +12,12 @@ from rich.markup import escape
 
 from authdiff.classifier import DEFAULT_PRIVILEGED_ROLES, classify_all
 from authdiff.graph import build_plans, find_edges
-from authdiff.models import Endpoint, RoleConfig
+from authdiff.models import Endpoint, Finding, RoleConfig, Severity
 from authdiff.replayer import NETWORK_ERROR_STATUS, PlanResults, replay_all
+from authdiff.reporters.json_reporter import render_json
+from authdiff.reporters.sarif_reporter import render_sarif
 from authdiff.reporters.table import render_findings
+from authdiff.repro import attach_setup_steps
 from authdiff.roles import (
     AuthDiffConfig,
     build_request_plans,
@@ -21,7 +26,14 @@ from authdiff.roles import (
 from authdiff.spec_parser import ALL_METHODS, DEFAULT_METHODS, parse_endpoints
 
 app = typer.Typer(help="AuthDiff: OpenAPI-driven API authorization auditor.")
-console = Console()
+# Status messages go to stderr so stdout holds only the report.
+console = Console(stderr=True)
+
+
+class OutputFormat(str, Enum):
+    TABLE = "table"
+    JSON = "json"
+    SARIF = "sarif"
 
 
 @app.callback()
@@ -103,6 +115,36 @@ def _print_plan_summary(endpoints, plans, cfg: AuthDiffConfig) -> None:
     )
 
 
+def _spec_uri(spec: str) -> str:
+    """Repo-relative spec path for SARIF, with a fallback for URLs."""
+    path = Path(spec)
+    if path.is_file() and path.resolve().is_relative_to(Path.cwd()):
+        return path.resolve().relative_to(Path.cwd()).as_posix()
+    return "openapi.json"
+
+
+def _report(
+    findings: list[Finding], fmt: OutputFormat, output: Path | None, spec: str
+) -> None:
+    if fmt is OutputFormat.TABLE:
+        if output is None:
+            render_findings(findings, Console())
+        else:
+            with output.open("w", encoding="utf-8") as file:
+                render_findings(findings, Console(file=file, width=160))
+        return
+
+    if fmt is OutputFormat.JSON:
+        text = render_json(findings)
+    else:
+        text = render_sarif(findings, _spec_uri(spec))
+    if output is None:
+        # Not rich: it would wrap long lines and corrupt the JSON.
+        typer.echo(text)
+    else:
+        output.write_text(text + "\n", encoding="utf-8")
+
+
 @app.command()
 def scan(
     spec: Annotated[str, typer.Option("--spec", help="URL or file path of openapi.json")],
@@ -115,14 +157,25 @@ def scan(
                  "them. CHANGES DATA: use only on a test environment.",
         ),
     ] = False,
+    output_format: Annotated[
+        OutputFormat, typer.Option("--format", help="Report format.")
+    ] = OutputFormat.TABLE,
+    output: Annotated[
+        Path | None,
+        typer.Option("--output", help="Write the report to this file."),
+    ] = None,
+    fail_on: Annotated[
+        Severity | None,
+        typer.Option("--fail-on", help="Exit 1 if a finding is at or above this."),
+    ] = None,
 ) -> None:
     """Scan an API for BOLA and BFLA flaws (read-only unless --allow-writes)."""
-    # 1. Load config. Exit code 2 = "bad usage/setup", reserved so that
-    #    later (v1.0) exit code 1 can mean "vulnerabilities found" for CI.
+    # Exit codes: 0 = passed, 1 = --fail-on threshold met, 2 = scan failed.
+    # 1. Load config.
     try:
         cfg = load_config(config)
     except (OSError, ValueError, yaml.YAMLError) as error:
-        console.print(f"[red]Could not load config:[/red] {error}")
+        console.print(f"[red]Could not load config:[/red] {escape(str(error))}")
         raise typer.Exit(code=2)
 
     # 2. Parse the spec. Write methods are only even loaded on opt-in.
@@ -131,16 +184,23 @@ def scan(
             spec, ALL_METHODS if allow_writes else DEFAULT_METHODS
         )
     except (httpx.HTTPError, OSError, ValueError) as error:
-        console.print(f"[red]Could not load spec:[/red] {error}")
+        console.print(f"[red]Could not load spec:[/red] {escape(str(error))}")
         raise typer.Exit(code=2)
 
     # 3. Build requests and 4. replay them as the roles.
-    if allow_writes:
-        all_results = asyncio.run(_scan_with_writes(endpoints, cfg))
-    else:
-        plans = build_request_plans(endpoints, cfg)
-        _print_plan_summary(endpoints, plans, cfg)
-        all_results = asyncio.run(replay_all(plans, cfg.roles, cfg.target_url))
+    try:
+        if allow_writes:
+            all_results = asyncio.run(_scan_with_writes(endpoints, cfg))
+        else:
+            plans = build_request_plans(endpoints, cfg)
+            _print_plan_summary(endpoints, plans, cfg)
+            all_results = asyncio.run(replay_all(plans, cfg.roles, cfg.target_url))
+    except typer.Exit:
+        raise
+    except Exception as error:
+        # An uncaught error would exit 1, which CI reads as "flaws found".
+        console.print(f"[red]Scan failed:[/red] {escape(repr(error))}")
+        raise typer.Exit(code=2)
 
     all_replays = [result for entry in all_results for result in entry.results]
     failed = sum(1 for r in all_replays if r.status_code == NETWORK_ERROR_STATUS)
@@ -161,12 +221,25 @@ def scan(
 
     # 5. Classify, 6. report.
     findings = classify_all(all_results, cfg)
-    render_findings(findings, console)
-    if allow_writes and findings:
-        console.print(
-            "[yellow]Note: IDs in the curl commands were deleted by cleanup. "
-            "Create a new object as the victim before reproducing.[/yellow]"
+    if allow_writes:
+        attach_setup_steps(
+            findings, endpoints, cfg.roles, cfg.target_url, DEFAULT_PRIVILEGED_ROLES
         )
+    try:
+        _report(findings, output_format, output, spec)
+    except OSError as error:
+        console.print(f"[red]Could not write report:[/red] {escape(str(error))}")
+        raise typer.Exit(code=2)
+
+    if any(f.setup_curls for f in findings):
+        console.print(
+            "[yellow]To reproduce: run the POST first, then put the returned id "
+            "in place of <ID>.[/yellow]"
+        )
+
+    # 7. CI gate.
+    if fail_on and any(f.severity.rank >= fail_on.rank for f in findings):
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

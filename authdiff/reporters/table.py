@@ -42,7 +42,7 @@ def render_findings(findings: list[Finding], console: Console | None = None) -> 
             escape(f"{finding.endpoint.method} {finding.endpoint.path}"),
             finding.attacker_role,
             escape(finding.evidence),
-            escape(finding.repro_curl),
+            escape("\n".join([*finding.setup_curls, finding.repro_curl])),
         )
 
     console.print(table)
