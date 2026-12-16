@@ -28,6 +28,13 @@ class Severity(str, Enum):
         return order.index(self)
 
 
+class BodyField(BaseModel):
+    """One top-level JSON field an endpoint expects in its request body."""
+    name: str
+    type: str  # JSON-schema type: "string", "integer", "number", "boolean", ...
+    required: bool = False
+
+
 class Endpoint(BaseModel):
     """One operation from the OpenAPI spec, e.g. GET /accounts/{account_id}."""
     method: HttpMethod
@@ -36,6 +43,8 @@ class Endpoint(BaseModel):
     path_params: list[str] = Field(default_factory=list)
     requires_auth: bool = True
     tag: str | None = None
+    # Fields to send as JSON on POST/PUT/PATCH. Empty for GET/DELETE.
+    body_fields: list[BodyField] = Field(default_factory=list)
 
 
 class RoleConfig(BaseModel):
@@ -57,6 +66,12 @@ class RequestPlan(BaseModel):
     endpoint: Endpoint
     resolved_path: str  # e.g. "/accounts/1"
     owner_role: str | None = None  # who owns this object (drives BOLA)
+    # JSON body to send for POST/PUT/PATCH; None for GET/DELETE.
+    body: dict[str, Any] | None = None
+    # If set, ONLY this role replays the plan. Used for requests that change
+    # state: each gets its own freshly created object, so roles never race
+    # to modify (or delete) the same object.
+    acting_role: str | None = None
 
 
 class ReplayResult(BaseModel):

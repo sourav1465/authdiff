@@ -39,7 +39,10 @@ async def _send_one(
         started = time.perf_counter()
         try:
             response = await client.request(
-                plan.endpoint.method, plan.resolved_path, headers=headers
+                plan.endpoint.method,
+                plan.resolved_path,
+                headers=headers,
+                json=plan.body,  # None means "send no body"
             )
         except httpx.HTTPError:
             elapsed_ms = (time.perf_counter() - started) * 1000
@@ -89,20 +92,27 @@ async def replay_all(
         # Build every (plan, role) request, then run them all at once.
         # All tasks exist immediately, but the semaphore lets only
         # `max_concurrency` of them actually send at a time.
-        tasks = []
-        for plan in plans:
+        jobs = []  # (index of the plan, the coroutine that sends it)
+        for index, plan in enumerate(plans):
             for role in roles:
-                tasks.append(_send_one(clients[role.name], semaphore, plan, role))
+                # A plan with acting_role is meant for ONE role only (see
+                # RequestPlan); every other role skips it.
+                if plan.acting_role is not None and plan.acting_role != role.name:
+                    continue
+                jobs.append((index, _send_one(clients[role.name], semaphore, plan, role)))
 
-        # gather() returns results in the SAME order as the tasks list,
+        # gather() returns results in the SAME order as the jobs list,
         # even though they finish in random order. We rely on that below.
-        flat_results = await asyncio.gather(*tasks)
+        flat_results = await asyncio.gather(*[coroutine for _, coroutine in jobs])
 
-    # Regroup the flat list: each plan owns the next len(roles) results.
-    grouped: list[PlanResults] = []
-    position = 0
-    for plan in plans:
-        chunk = flat_results[position : position + len(roles)]
-        position += len(roles)
-        grouped.append(PlanResults(plan=plan, results=list(chunk)))
-    return grouped
+    # Hand every result back to the plan it belongs to. Plans can have
+    # different numbers of results now (one role vs all roles), so we
+    # use the stored plan index instead of slicing by len(roles).
+    results_per_plan: list[list[ReplayResult]] = [[] for _ in plans]
+    for (index, _), result in zip(jobs, flat_results):
+        results_per_plan[index].append(result)
+
+    return [
+        PlanResults(plan=plan, results=results)
+        for plan, results in zip(plans, results_per_plan)
+    ]
