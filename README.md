@@ -119,13 +119,23 @@ python -m pytest
 - Cleanup assumes `DELETE /collection/{id}` works. Check the cleanup summary for leftovers.
 - If only some requests get no response, the scan warns but can still exit `0`.
 - `PATCH` is implemented but not tested against VulnBank.
+- Newly created objects start with empty sub-resources (e.g., `[]` statements), which can hide a BOLA in `--allow-writes` mode. Run both default (seeded) and `--allow-writes` modes together.
+- Cleanup assumes every `POST` creates a new resource; on "get-or-create" endpoints it could delete existing data, so only run `--allow-writes` against test environments.
 
 A clean report means these checks found nothing, not that the API is secure. Only scan systems you are authorized to test.
 
 ## Screenshots
 
-_To be added._
+### Terminal Scan (`--allow-writes`)
+![AuthDiff terminal scan](docs/screenshots/cli-scan.png)
+
+### GitHub Code Scanning (SARIF 2.1.0)
+![GitHub Code Scanning showing 6 AuthDiff alerts](docs/screenshots/code-scanning.png)
 
 ## Future work
 
 Web dashboard, Discord/Telegram alerts, environment variables in the config, nested resources.
+
+## License
+
+Released under the [MIT License](LICENSE).
