@@ -1,0 +1,62 @@
+name: AuthDiff
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt pytest==9.2.0
+      - run: python -m pytest -q
+
+  scan:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write # needed to upload SARIF
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt
+
+      - name: Start VulnBank
+        run: |
+          uvicorn target_app.main:app --port 8000 &
+          curl --retry 20 --retry-connrefused --retry-delay 1 -fsS \
+            http://localhost:8000/openapi.json -o openapi.json
+
+      # VulnBank is vulnerable ON PURPOSE, so the gate must trip (exit 1).
+      # For your own API, replace these lines with the scan command alone,
+      # so that findings fail the build.
+      - name: Scan and check that the gate trips
+        run: |
+          code=0
+          python -m authdiff scan --spec openapi.json \
+            --config config/authdiff.yaml --allow-writes \
+            --format sarif --output results.sarif --fail-on high || code=$?
+          echo "AuthDiff exit code: $code"
+          test "$code" -eq 1
+
+      # always(): upload even when the gate failed the job.
+      # Pull requests from forks get a read-only token, so they are skipped.
+      - name: Upload to Code Scanning
+        if: >-
+          always() && hashFiles('results.sarif') != '' &&
+          (github.event_name != 'pull_request' ||
+           github.event.pull_request.head.repo.full_name == github.repository)
+        uses: github/codeql-action/upload-sarif@v4
+        with:
+          sarif_file: results.sarif
